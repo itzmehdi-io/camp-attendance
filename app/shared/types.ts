@@ -1,0 +1,258 @@
+import type { HallId } from "./seat-layout";
+
+export type PunchAction = "entry1" | "exit1" | "entry2" | "exit2";
+
+/** Approval state of a single punch (entry or exit). */
+export type ApprovalStatus = "approved" | "pending";
+
+export type AttendanceState = {
+  entry1: string | null;
+  exit1: string | null;
+  entry2: string | null;
+  exit2: string | null;
+  /** Null when that punch does not exist yet. */
+  entry1Status: ApprovalStatus | null;
+  exit1Status: ApprovalStatus | null;
+  entry2Status: ApprovalStatus | null;
+  exit2Status: ApprovalStatus | null;
+  nextAction: PunchAction | null;
+  pendingAction: PunchAction | null;
+  completed: boolean;
+};
+
+export type PublicAttendanceRow = {
+  ref: string;
+  firstName: string;
+  lastName: string;
+  seatNo: number;
+  sortKey: string;
+  entry1Status?: ApprovalStatus | null;
+  exit1Status?: ApprovalStatus | null;
+  entry2Status?: ApprovalStatus | null;
+  exit2Status?: ApprovalStatus | null;
+  entry1: string | null;
+  exit1: string | null;
+  entry2: string | null;
+  exit2: string | null;
+};
+
+export type WorkHoursDay = {
+  enabled: boolean;
+  start: string;
+  end: string;
+};
+
+export type WorkHours = Record<string, WorkHoursDay>;
+
+export type AppSettings = {
+  campName: string;
+  timezone: string;
+  grades: string[];
+  publicOnlyPresent: boolean;
+  requireAttendanceApproval: boolean;
+  studentSessionDays: number;
+  adminSessionHours: number;
+  workHours: WorkHours;
+  /** Halls whose seats members cannot pick right now (visible but locked). */
+  disabledSeatHalls: HallId[];
+};
+
+export type StudentSessionUser = {
+  role: "student";
+  sessionId: string;
+  studentId: string;
+  username: string;
+  firstName: string;
+  lastName: string;
+  nationalId: string;
+  /** 0 means the member has no approved seat yet. */
+  seatNo: number;
+  isDefaultPassword: boolean;
+  membershipStart: string | null;
+  membershipEnd: string | null;
+  cardToken: string | null;
+};
+
+export type AdminSessionUser = {
+  role: "admin";
+  sessionId: string;
+  adminId: string;
+  username: string;
+  displayName: string;
+  adminRole: string;
+  isPrimary: boolean;
+};
+
+export type SessionUser = StudentSessionUser | AdminSessionUser;
+
+export type MessageAudience = "all" | "members" | "users";
+export type MessageLabel = "urgent" | "important" | "normal";
+
+export type AdminMessage = {
+  id: string;
+  body: string;
+  label: MessageLabel;
+  audience: MessageAudience;
+  userIds: string[];
+  isActive: boolean;
+  createdAt: string;
+  createdBy: string | null;
+};
+
+export type ActionResult<T = unknown> =
+  | { ok: true; data?: T; message?: string }
+  | { ok: false; error: string; fieldErrors?: Record<string, string> };
+
+export type LiveServerMessage =
+  | {
+      type: "snapshot";
+      date: string;
+      timeZone: string;
+      rows: PublicAttendanceRow[];
+    }
+  | { type: "upsert"; date: string; row: PublicAttendanceRow }
+  | { type: "remove"; date: string; ref: string }
+  | { type: "reset"; date: string; timeZone: string }
+  | { type: "pong" };
+
+export type LiveClientMessage = { type: "ping" } | { type: "resync" };
+
+export type LiveEvent =
+  | { kind: "upsert"; date: string; row: PublicAttendanceRow }
+  | { kind: "remove"; date: string; ref: string };
+
+export type StudentListItem = {
+  id: string;
+  nationalId: string;
+  firstName: string;
+  lastName: string;
+  phone: string | null;
+  grade: string | null;
+  school: string | null;
+  seatNo: number;
+  isActive: boolean;
+  createdAt: string;
+  lastPayment: { amount: number; paidOn: string } | null;
+};
+
+export type AttendanceHistoryRow = {
+  id: string;
+  localDate: string;
+  slot: number;
+  entryAt: string;
+  exitAt: string | null;
+  entrySource: string;
+  exitSource: string | null;
+  entryStatus: ApprovalStatus;
+  exitStatus: ApprovalStatus | null;
+  minutes: number | null;
+};
+
+export type PendingPunch = {
+  id: string;
+  studentId: string;
+  localDate: string;
+  action: PunchAction;
+  at: string;
+  firstName: string;
+  lastName: string;
+  seatNo: number;
+  requestedAt: string;
+};
+
+export type AdminAttendanceRow = AttendanceHistoryRow & {
+  studentId: string;
+  firstName: string;
+  lastName: string;
+  seatNo: number;
+};
+export type PaymentListItem = {
+  id: string;
+  studentId: string;
+  firstName: string;
+  lastName: string;
+  seatNo: number;
+  amount: number;
+  paidOn: string;
+  note: string | null;
+  createdAt: string;
+};
+
+export type AdminListItem = {
+  id: string;
+  username: string;
+  displayName: string;
+  role: string;
+  isActive: boolean;
+  createdAt: string;
+  lastLoginAt: string | null;
+};
+
+export type StudentSummaryRow = {
+  studentId: string;
+  firstName: string;
+  lastName: string;
+  seatNo: number;
+  days: number;
+  sessions: number;
+  minutes: number;
+  openSessions: number;
+};
+
+export type DashboardStats = {
+  totalStudents: number;
+  activeStudents: number;
+  inactiveStudents: number;
+  todayEntries: number;
+  present: number;
+  incomplete: number;
+  complete: number;
+  absent: number;
+};
+
+export type RegistrationRequestKind = "new" | "renew";
+
+export type RegistrationRequestStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "cancelled";
+
+export type RegistrationRequestListItem = {
+  id: string;
+  studentId: string;
+  firstName: string;
+  lastName: string;
+  nationalId: string;
+  /** Seat requested in this application. */
+  seatNo: number;
+  /** Currently assigned seat, 0 when the member has none yet. */
+  currentSeatNo: number;
+  kind: RegistrationRequestKind;
+  status: RegistrationRequestStatus;
+  note: string | null;
+  adminNote: string | null;
+  hasReceipt: boolean;
+  membershipStart: string | null;
+  membershipEnd: string | null;
+  createdAt: string;
+  reviewedAt: string | null;
+};
+
+export type RegistrationRequestDetail = RegistrationRequestListItem & {
+  phone: string | null;
+  grade: string | null;
+  school: string | null;
+  receiptMime: string | null;
+  receiptSize: number | null;
+  receiptName: string | null;
+  reviewedBy: string | null;
+};
+
+export type MembershipSnapshot = {
+  /** 0 when no seat has been approved yet. */
+  seatNo: number;
+  start: string | null;
+  end: string | null;
+  cardToken: string | null;
+};

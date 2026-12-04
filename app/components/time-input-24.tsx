@@ -1,0 +1,171 @@
+import { useEffect, useRef, useState } from "react";
+import { toAsciiDigits, toPersianDigits } from "~/shared/persian";
+
+/** بزرگ‌ترین مقدار مجاز برای بخش ساعت (۲۴ یعنی پایان روز). */
+export const MAX_CLOCK_HOUR = 24;
+export const MAX_CLOCK_MINUTE = 59;
+
+function split(value: string): [string, string] {
+  const [hour = "", minute = ""] = (value || "").split(":");
+  return [
+    hour.replace(/\D/g, "").slice(0, 2),
+    minute.replace(/\D/g, "").slice(0, 2),
+  ];
+}
+
+function pad(value: string): string {
+  return value.padStart(2, "0");
+}
+
+/** فقط رقم می‌پذیرد و مقدار را از سقف تعیین‌شده بیشتر نمی‌کند. */
+function sanitize(raw: string, max: number): string {
+  const digits = toAsciiDigits(raw).replace(/\D/g, "").slice(0, 2);
+  if (!digits) return "";
+  return Number(digits) > max ? String(max) : digits;
+}
+
+function normalize(value: string): string {
+  const [hour, minute] = split(value);
+  const nextHour = hour === "" ? "00" : pad(hour);
+  const nextMinute = nextHour === "24" ? "00" : minute === "" ? "00" : pad(minute);
+  return `${nextHour}:${nextMinute}`;
+}
+
+const inputClass =
+  "w-7 rounded-md bg-transparent text-center text-sm font-bold tabular text-ink-800 outline-none placeholder:font-medium placeholder:text-ink-300 disabled:text-ink-400";
+
+/**
+ * ورودی ساعت ۲۴ ساعته و فشرده.
+ * دو کادر عددی (ساعت و دقیقه) که با کیبورد پر می‌شوند؛ ساعت بین ۰ تا ۲۴ و دقیقه بین ۰ تا ۵۹.
+ * با پر شدن دو رقم ساعت، فوکوس خودکار به دقیقه می‌رود.
+ */
+export function TimeInput24({
+  value,
+  onChange,
+  id,
+  name,
+  disabled,
+  ariaLabel = "ساعت",
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  id?: string;
+  /** When set, a hidden input posts the current "HH:MM" value inside a form. */
+  name?: string;
+  disabled?: boolean;
+  ariaLabel?: string;
+}) {
+  const [hour, setHour] = useState(() => split(value)[0]);
+  const [minute, setMinute] = useState(() => split(value)[1]);
+  const lastEmitted = useRef(value);
+  const minuteRef = useRef<HTMLInputElement | null>(null);
+
+  // همگام‌سازی با تغییر مقدار از بیرون (مثلاً «افزودن خروج» یا بازنشانی فرم).
+  useEffect(() => {
+    if (value === lastEmitted.current) return;
+    const [nextHour, nextMinute] = split(value);
+    setHour(nextHour);
+    setMinute(nextHour === "24" ? "00" : nextMinute);
+    lastEmitted.current = value;
+  }, [value]);
+
+  const commit = (nextHour: string, nextMinute: string) => {
+    const next = normalize(`${nextHour}:${nextMinute}`);
+    lastEmitted.current = next;
+    onChange(next);
+  };
+
+  const changeHour = (raw: string) => {
+    if (raw.includes(":")) {
+      // چسباندن یک زمان کامل مثل «14:30»
+      const [rawHour, rawMinute] = raw.split(":");
+      const nextHour = sanitize(rawHour ?? "", MAX_CLOCK_HOUR);
+      const nextMinute =
+        nextHour === "24" ? "00" : sanitize(rawMinute ?? "", MAX_CLOCK_MINUTE);
+      setHour(nextHour);
+      setMinute(nextMinute);
+      commit(nextHour, nextMinute);
+      return;
+    }
+
+    const nextHour = sanitize(raw, MAX_CLOCK_HOUR);
+    const nextMinute = nextHour === "24" ? "00" : minute;
+    setHour(nextHour);
+    setMinute(nextMinute);
+    commit(nextHour, nextMinute);
+
+    if (nextHour.length === 2 && nextHour !== "24") {
+      minuteRef.current?.focus();
+      minuteRef.current?.select();
+    }
+  };
+
+  const changeMinute = (raw: string) => {
+    if (hour === "24") return;
+    const nextMinute = sanitize(raw, MAX_CLOCK_MINUTE);
+    setMinute(nextMinute);
+    commit(hour, nextMinute);
+  };
+
+  const blurHour = (raw: string) => {
+    const nextHour = pad(sanitize(raw, MAX_CLOCK_HOUR) || "00");
+    const nextMinute = nextHour === "24" ? "00" : minute === "" ? "00" : pad(minute);
+    setHour(nextHour);
+    setMinute(nextMinute);
+    commit(nextHour, nextMinute);
+  };
+
+  const blurMinute = (raw: string) => {
+    const nextMinute = pad(sanitize(raw, MAX_CLOCK_MINUTE) || "00");
+    const nextHour = hour === "" ? "00" : pad(hour);
+    setMinute(nextMinute);
+    setHour(nextHour);
+    commit(nextHour, nextMinute);
+  };
+
+  return (
+    <div
+      dir="ltr"
+      className="inline-flex items-center gap-0.5 rounded-xl border border-ink-300 bg-white px-1.5 py-1 shadow-sm transition focus-within:border-brand-500 focus-within:ring-4 focus-within:ring-brand-500/10"
+    >
+      {name ? (
+        <input type="hidden" name={name} value={normalize(value)} />
+      ) : null}
+      <input
+        id={id}
+        type="text"
+        inputMode="numeric"
+        autoComplete="off"
+        pattern="[0-9۰-۹٠-٩]*"
+        maxLength={2}
+        value={toPersianDigits(hour)}
+        placeholder="۰۰"
+        disabled={disabled}
+        aria-label={`${ariaLabel} — ساعت (۰ تا ۲۴)`}
+        onChange={(event) => changeHour(event.target.value)}
+        onFocus={(event) => event.currentTarget.select()}
+        onBlur={(event) => blurHour(event.target.value)}
+        className={inputClass}
+      />
+      <span aria-hidden="true" className="text-sm font-bold text-ink-400">
+        :
+      </span>
+      <input
+        ref={minuteRef}
+        type="text"
+        inputMode="numeric"
+        autoComplete="off"
+        pattern="[0-9۰-۹٠-٩]*"
+        maxLength={2}
+        value={toPersianDigits(minute)}
+        placeholder="۰۰"
+        disabled={disabled || hour === "24"}
+        aria-label={`${ariaLabel} — دقیقه (۰ تا ۵۹)`}
+        onChange={(event) => changeMinute(event.target.value)}
+        onFocus={(event) => event.currentTarget.select()}
+        onBlur={(event) => blurMinute(event.target.value)}
+        className={inputClass}
+      />
+    </div>
+  );
+}

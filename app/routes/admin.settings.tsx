@@ -1,0 +1,666 @@
+import type { Route } from "./+types/admin.settings";
+import { useEffect, useState } from "react";
+import { Form, useFetcher, useRevalidator } from "react-router";
+import { requireAdmin, mutationGuard, fail, zodFieldErrors } from "~/.server/guards";
+import { getSettings, saveSettings } from "~/.server/services/settings";
+import { listStudentOptions } from "~/.server/services/students";
+import {
+  getDataCounts,
+  purgeData,
+  type PurgeKind,
+} from "~/.server/services/maintenance";
+import { logAudit } from "~/.server/services/audit";
+import { settingsSchema } from "~/shared/schemas";
+import { TIMEZONE_OPTIONS, WORK_DAYS } from "~/shared/constants";
+import { SEAT_HALLS, isHallId, type HallId } from "~/shared/seat-layout";
+import { toPersianDigits } from "~/shared/persian";
+import type { ActionResult } from "~/shared/types";
+import {
+  Alert,
+  Button,
+  Card,
+  CardHeader,
+  Field,
+  Input,
+  LinkButton,
+  Modal,
+  PageHeader,
+  Select,
+  Textarea,
+  Toast,
+  cn,
+} from "~/components/ui";
+import { Icon } from "~/components/icons";
+import { TimeInput24 } from "~/components/time-input-24";
+import {
+  CardCodeSwitch,
+  useCardCodeType,
+} from "~/components/card-code-switcher";
+
+export async function loader({ request }: Route.LoaderArgs) {
+  const admin = await requireAdmin(request);
+  const [settings, students, counts] = await Promise.all([
+    getSettings(true),
+    listStudentOptions(),
+    getDataCounts(),
+  ]);
+  return { settings, students, counts, isPrimary: admin.isPrimary };
+}
+
+export async function action({ request }: Route.ActionArgs) {
+  const admin = await requireAdmin(request);
+  const guard = mutationGuard(request);
+  if (guard) return guard;
+
+  const form = await request.formData();
+  const intent = String(form.get("intent") ?? "");
+  if (intent === "purge") {
+    if (!admin.isPrimary) {
+      return fail("حذف دسته‌ای داده‌ها فقط توسط مدیر اصلی امکان‌پذیر است.");
+    }
+    const kindRaw = String(form.get("kind") ?? "");
+    if (kindRaw !== "payments" && kindRaw !== "attendance" && kindRaw !== "students") {
+      return fail("دسته داده انتخاب‌شده معتبر نیست.");
+    }
+    const studentId = String(form.get("studentId") ?? "") || null;
+    const result = await purgeData(
+      kindRaw as PurgeKind,
+      studentId,
+      admin,
+      request.headers.get("CF-Connecting-IP") ?? undefined,
+    );
+    return result.ok
+      ? {
+          ok: true as const,
+          message: `${toPersianDigits(result.deleted)} رکورد حذف شد.`,
+          purged: true,
+          deleted: result.deleted,
+        }
+      : fail(result.error);
+  }
+
+  const grades = String(form.get("grades") ?? "")
+    .split(/[\n,،]/)
+    .map((grade) => grade.trim())
+    .filter(Boolean);
+
+  const workHours = Object.fromEntries(
+    WORK_DAYS.map((day) => [
+      day.key,
+      {
+        enabled: String(form.get(`wh_${day.key}_enabled`)) === "on",
+        start: String(form.get(`wh_${day.key}_start`) ?? "07:00"),
+        end: String(form.get(`wh_${day.key}_end`) ?? "20:00"),
+      },
+    ]),
+  );
+
+  const parsed = settingsSchema.safeParse({
+    campName: form.get("campName"),
+    timezone: form.get("timezone"),
+    grades,
+    publicOnlyPresent: String(form.get("publicOnlyPresent")) === "true",
+    requireAttendanceApproval: String(form.get("requireAttendanceApproval")) === "true",
+    studentSessionDays: form.get("studentSessionDays"),
+    adminSessionHours: form.get("adminSessionHours"),
+    workHours,
+    disabledSeatHalls: form
+      .getAll("disabledSeatHalls")
+      .map(String)
+      .filter(isHallId),
+  });
+
+  if (!parsed.success) {
+    return fail("تنظیمات واردشده معتبر نیست.", zodFieldErrors(parsed.error));
+  }
+
+  const before = await getSettings(true);
+  await saveSettings(parsed.data, admin.adminId);
+  await logAudit({
+    actor: admin,
+    action: "settings.update",
+    targetType: "settings",
+    before,
+    after: parsed.data,
+  });
+  return { ok: true as const, message: "تنظیمات با موفقیت ذخیره شد." };
+}
+
+export function meta() {
+  return [{ title: "تنظیمات | سامانه هوشمند حضور و غیاب" }];
+}
+
+export default function AdminSettings({ loaderData, actionData }: Route.ComponentProps) {
+  const { settings, students, counts, isPrimary } = loaderData;
+  const [cardCodeType, setCardCodeType] = useCardCodeType();
+  const [workDraft, setWorkDraft] = useState<Record<string, { start: string; end: string }>>(
+    () => {
+      const draft: Record<string, { start: string; end: string }> = {};
+      for (const day of WORK_DAYS) {
+        const value = settings.workHours[day.key];
+        draft[day.key] = {
+          start: value?.start ?? "07:00",
+          end: value?.end ?? "20:00",
+        };
+      }
+      return draft;
+    },
+  );
+  const fieldErrors = actionData && !actionData.ok ? actionData.fieldErrors : undefined;
+  const [disabledHalls, setDisabledHalls] = useState<HallId[]>(
+    () => settings.disabledSeatHalls,
+  );
+
+  return (
+    <div>
+      <PageHeader title="تنظیمات سامانه" />
+
+      {actionData?.ok ? (
+        <Toast tone="success">{actionData.message}</Toast>
+      ) : actionData && !actionData.ok ? (
+        <Alert tone="error" className="mb-4">
+          {actionData.error}
+        </Alert>
+      ) : null}
+
+      <Form method="post" className="grid gap-4 lg:grid-cols-2">
+        <div className="grid gap-4 lg:row-span-2 lg:grid-rows-subgrid">
+          <Card className="overflow-hidden">
+            <CardHeader title="مشخصات کمپ" description="در عنوان‌ها و صفحه اصلی نمایش داده می‌شود" icon="home" />
+            <div className="space-y-3.5 p-4 sm:p-5">
+              <Field label="نام کمپ" htmlFor="campName" required error={fieldErrors?.campName}>
+                <Input
+                  id="campName"
+                  name="campName"
+                  defaultValue={settings.campName}
+                  invalid={Boolean(fieldErrors?.campName)}
+                  required
+                />
+              </Field>
+              <Field
+                label="منطقه زمانی"
+                htmlFor="timezone"
+                required
+                error={fieldErrors?.timezone}
+                hint="تاریخ و ساعت سرور بر اساس این منطقه محاسبه می‌شود."
+              >
+                <Select id="timezone" name="timezone" defaultValue={settings.timezone}>
+                  {TIMEZONE_OPTIONS.map((zone) => (
+                    <option key={zone} value={zone}>
+                      {zone}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              <Field
+                label="پایه‌های تحصیلی"
+                htmlFor="grades"
+                required
+                error={fieldErrors?.grades}
+                hint="هر پایه در یک خط یا جدا شده با کاما."
+              >
+                <Textarea
+                  id="grades"
+                  name="grades"
+                  defaultValue={settings.grades.join("\n")}
+                  rows={5}
+                  invalid={Boolean(fieldErrors?.grades)}
+                />
+              </Field>
+            </div>
+          </Card>
+
+          <Card className="overflow-hidden">
+            <CardHeader title="صفحه عمومی" icon="eye" />
+            <div className="space-y-3.5 p-4 sm:p-5">
+              <Field
+                label="نمایش در صفحه اصلی"
+                htmlFor="publicOnlyPresent"
+                hint="در حالت «فقط حاضران»، تنها افرادی که امروز ورود ثبت کرده‌اند نمایش داده می‌شوند."
+              >
+                <Select
+                  id="publicOnlyPresent"
+                  name="publicOnlyPresent"
+                  defaultValue={String(settings.publicOnlyPresent)}
+                >
+                  <option value="true">فقط حاضران امروز</option>
+                  <option value="false">نمایش داده‌های موجود</option>
+                </Select>
+              </Field>
+            </div>
+          </Card>
+        </div>
+
+        <div className="grid gap-4 lg:row-span-2 lg:grid-rows-subgrid">
+          <Card
+            className="flex flex-col overflow-hidden"
+            data-tour-id="settings-halls"
+          >
+            <CardHeader
+              title="دسترسی سالن‌ها"
+              description="سالن غیرفعال در نقشه دیده می‌شود اما انتخاب صندلی در آن موقتاً بسته است."
+              icon="seat"
+            />
+            <div className="flex flex-1 flex-col divide-y divide-ink-100">
+              {SEAT_HALLS.map((hall) => {
+                const disabled = disabledHalls.includes(hall.id);
+                return (
+                  <label
+                    key={hall.id}
+                    className="flex flex-1 cursor-pointer items-center justify-between gap-3 px-4 py-4 transition hover:bg-ink-50/60 sm:px-5"
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <span
+                        className={cn(
+                          "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ring-1 ring-inset",
+                          disabled
+                            ? "bg-rose-50 text-rose-600 ring-rose-200"
+                            : "bg-brand-50 text-brand-700 ring-brand-100",
+                        )}
+                      >
+                        <Icon name="seat" className="h-4 w-4" />
+                      </span>
+                      <span className="min-w-0">
+                        <span className="block text-xs font-bold text-ink-800">
+                          {hall.name}
+                        </span>
+                        <span
+                          className={cn(
+                            "mt-0.5 block text-[10px]",
+                            disabled ? "text-rose-600" : "text-ink-400",
+                          )}
+                        >
+                          {disabled
+                            ? "انتخاب صندلی بسته است"
+                            : "باز برای انتخاب صندلی"}
+                        </span>
+                      </span>
+                    </span>
+                    <span className="flex shrink-0 items-center gap-2">
+                      <span
+                        className={cn(
+                          "hidden rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ring-inset sm:inline-flex",
+                          disabled
+                            ? "bg-rose-50 text-rose-700 ring-rose-200"
+                            : "bg-emerald-50 text-emerald-700 ring-emerald-200",
+                        )}
+                      >
+                        {disabled ? "غیرفعال" : "فعال"}
+                      </span>
+                      <input
+                        type="checkbox"
+                        name="disabledSeatHalls"
+                        value={hall.id}
+                        checked={disabled}
+                        onChange={(event) => {
+                          const checked = event.target.checked;
+                          setDisabledHalls((current) =>
+                            checked
+                              ? [...new Set([...current, hall.id])]
+                              : current.filter((id) => id !== hall.id),
+                          );
+                        }}
+                        className="sr-only"
+                      />
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "relative inline-flex h-5 w-9 items-center rounded-full transition",
+                          disabled ? "bg-rose-500" : "bg-ink-300",
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            "absolute h-4 w-4 rounded-full bg-white shadow transition-all",
+                            disabled ? "start-4" : "start-0.5",
+                          )}
+                        />
+                      </span>
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+            <p className="border-t border-ink-100 bg-ink-50/50 px-4 py-2.5 text-[10px] leading-5 text-ink-400 sm:px-5">
+              پیام محدودیت هنگام باز کردن سالن به اعضا نمایش داده می‌شود؛ خود سالن از نقشه حذف نمی‌شود.
+            </p>
+          </Card>
+
+          <Card className="overflow-hidden" data-tour-id="settings-approval">
+            <CardHeader title="امنیت و نشست‌ها" icon="shield" />
+            <div className="border-b border-ink-100 px-4 py-3 sm:px-5">
+              <label className="flex cursor-pointer items-start gap-3 text-xs">
+                <input
+                  type="checkbox"
+                  name="requireAttendanceApproval"
+                  defaultChecked={settings.requireAttendanceApproval}
+                  className="mt-0.5 h-4 w-4 accent-brand-600"
+                />
+                <span>
+                  <span className="block font-bold text-ink-800">الزام تایید ورود و خروج توسط مدیر</span>
+                  <span className="mt-1 block leading-5 text-ink-500">ورود و خروج اعضا تا زمان بررسی مدیر، نهایی و در فهرست حاضران نمایش داده نمی‌شود.</span>
+                </span>
+              </label>
+            </div>
+            <div className="grid gap-3.5 p-4 sm:grid-cols-2 sm:p-5">
+              <Field
+                label="اعتبار ورود اعضا (روز)"
+                htmlFor="studentSessionDays"
+                error={fieldErrors?.studentSessionDays}
+              >
+                <Input
+                  id="studentSessionDays"
+                  name="studentSessionDays"
+                  type="number"
+                  min={1}
+                  max={90}
+                  defaultValue={settings.studentSessionDays}
+                  dir="ltr"
+                  className="text-left tabular"
+                />
+              </Field>
+              <Field
+                label="اعتبار ورود مدیر (ساعت)"
+                htmlFor="adminSessionHours"
+                error={fieldErrors?.adminSessionHours}
+              >
+                <Input
+                  id="adminSessionHours"
+                  name="adminSessionHours"
+                  type="number"
+                  min={1}
+                  max={720}
+                  defaultValue={settings.adminSessionHours}
+                  dir="ltr"
+                  className="text-left tabular"
+                />
+              </Field>
+            </div>
+          </Card>
+        </div>
+
+        <Card className="overflow-hidden lg:col-span-2" data-tour-id="settings-workhours">
+            <CardHeader
+              title="ساعت کاری"
+              description="در روزهای فعال، اعضا فقط داخل این بازه می‌توانند ورود یا خروج ثبت کنند."
+              icon="clock"
+            />
+            <div className="divide-y divide-ink-100">
+              {WORK_DAYS.map((day) => {
+                const value = settings.workHours[day.key];
+                return (
+                  <div
+                    key={day.key}
+                    className="flex flex-wrap items-center gap-3 px-4 py-3 sm:px-5"
+                  >
+                    <label className="flex min-w-24 items-center gap-2 text-xs font-bold text-ink-800">
+                      <input
+                        type="checkbox"
+                        name={`wh_${day.key}_enabled`}
+                        defaultChecked={value?.enabled}
+                        className="h-4 w-4 accent-brand-600"
+                      />
+                      {day.label}
+                    </label>
+                    <span className="text-[11px] text-ink-400">از</span>
+                    <TimeInput24
+                      name={`wh_${day.key}_start`}
+                      value={workDraft[day.key].start}
+                      onChange={(next) =>
+                        setWorkDraft((draft) => ({
+                          ...draft,
+                          [day.key]: { ...draft[day.key], start: next },
+                        }))
+                      }
+                      ariaLabel={`${day.label} — شروع`}
+                    />
+                    <span className="text-[11px] text-ink-400">تا</span>
+                    <TimeInput24
+                      name={`wh_${day.key}_end`}
+                      value={workDraft[day.key].end}
+                      onChange={(next) =>
+                        setWorkDraft((draft) => ({
+                          ...draft,
+                          [day.key]: { ...draft[day.key], end: next },
+                        }))
+                      }
+                      ariaLabel={`${day.label} — پایان`}
+                    />
+                    <span className="ms-auto text-[10px] text-ink-400">
+                      {value?.enabled ? "محدودیت فعال" : "بدون محدودیت"}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+            {fieldErrors?.workHours ? (
+              <p className="border-t border-rose-100 bg-rose-50 px-4 py-2 text-[11px] font-medium text-rose-700">
+                {fieldErrors.workHours}
+              </p>
+            ) : null}
+          </Card>
+
+        <div className="flex justify-end lg:col-span-2">
+          <Button type="submit" icon="check" size="lg">
+            ذخیره تنظیمات
+          </Button>
+        </div>
+      </Form>
+
+      <Card className="mt-4 overflow-hidden">
+        <CardHeader
+          title="چاپ و خروجی"
+          description="تهیه فایل PDF کارت عضویت و چینش صندلیها از طریق پنجره چاپ مرورگر"
+          icon="printer"
+        />
+        <div className="grid gap-3 p-4 sm:grid-cols-2 sm:p-5">
+          <div className="rounded-xl border border-ink-200 p-3">
+            <p className="text-xs font-bold text-ink-800">کارت عضویت اعضای فعال</p>
+            <p className="mt-1 text-[10px] leading-5 text-ink-500">
+              دقیقاً مشابه کارت عادی؛ در حالت بارکد ۸ کارت و در حالت کیوآر ۱۰ کارت در هر صفحه A4.
+            </p>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <CardCodeSwitch value={cardCodeType} onChange={setCardCodeType} />
+              <LinkButton to="/admin/cards" icon="printer" variant="outline" size="sm">
+                چاپ کارت عضویت
+              </LinkButton>
+            </div>
+          </div>
+          <div className="rounded-xl border border-ink-200 p-3">
+            <p className="text-xs font-bold text-ink-800">چینش صندلیها</p>
+            <p className="mt-1 text-[10px] leading-5 text-ink-500">
+              شماره و نام عضو روی هر صندلی؛ هر سالن در یک صفحه جداگانه A4 چاپ میشود.
+            </p>
+            <div className="mt-3">
+              <LinkButton to="/admin/seats/print" icon="printer" variant="outline" size="sm">
+                چاپ چینش صندلیها
+              </LinkButton>
+            </div>
+          </div>
+        </div>
+      </Card>
+
+      {isPrimary ? (
+        <CleanupSection students={students} counts={counts} />
+      ) : null}
+
+      <p className="mt-4 flex items-center gap-1 text-[10px] text-ink-400">
+        <Icon name="warning" className="h-3.5 w-3.5" />
+        تغییر منطقه زمانی روی رکوردهای قبلی اثر ندارد و فقط ثبت‌های جدید را تغییر می‌دهد.
+      </p>
+    </div>
+  );
+}
+
+type CleanupResponse = ActionResult & { purged?: boolean; deleted?: number };
+
+const CLEANUP_KINDS: Array<{
+  key: PurgeKind;
+  label: string;
+  description: string;
+  icon: "card" | "clock" | "users";
+}> = [
+  { key: "payments", label: "پرداخت‌ها", description: "همه رکوردهای پرداخت یک عضو یا همه اعضا", icon: "card" },
+  { key: "attendance", label: "حضور و غیاب", description: "همه رکوردهای ورود و خروج یک عضو یا همه اعضا", icon: "clock" },
+  { key: "students", label: "اعضا", description: "حذف عضو همراه با پرداخت‌ها و سوابق حضور او", icon: "users" },
+];
+
+function CleanupSection({
+  students,
+  counts,
+}: {
+  students: Array<{ id: string; firstName: string; lastName: string; seatNo: number; isActive: boolean }>;
+  counts: Record<PurgeKind, number>;
+}) {
+  const fetcher = useFetcher<CleanupResponse>();
+  const revalidator = useRevalidator();
+  const [kind, setKind] = useState<PurgeKind>("payments");
+  const [studentId, setStudentId] = useState("");
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [message, setMessage] = useState<{ tone: "success" | "error"; text: string } | null>(null);
+  const busy = fetcher.state !== "idle";
+
+  useEffect(() => {
+    if (fetcher.data?.ok) {
+      setMessage({
+        tone: "success",
+        text: fetcher.data.message ?? "رکوردهای انتخاب‌شده حذف شدند.",
+      });
+      setConfirmOpen(false);
+      revalidator.revalidate();
+    }
+  }, [fetcher.data]);
+
+  const selected = CLEANUP_KINDS.find((item) => item.key === kind) ?? CLEANUP_KINDS[0];
+  const targetName = studentId
+    ? students.find((student) => student.id === studentId)
+    : null;
+  const targetLabel = targetName
+    ? `${targetName.firstName} ${targetName.lastName}`
+    : "همه اعضا";
+
+  return (
+    <Card className="mt-4 overflow-hidden border-rose-200" data-tour-id="settings-cleanup">
+      <CardHeader
+        title="حذف داده‌ها"
+        description="حذف دسته‌ای رکوردها؛ این عملیات قابل بازگشت نیست."
+        icon="trash"
+      />
+      <div className="space-y-3.5 p-4 sm:p-5">
+        {message ? (
+          message.tone === "success" ? (
+            <Toast key={message.text} tone="success">{message.text}</Toast>
+          ) : (
+            <Alert tone="error" dismissible>
+              {message.text}
+            </Alert>
+          )
+        ) : null}
+        {fetcher.data && !fetcher.data.ok ? (
+          <Alert tone="error" dismissible>
+            {fetcher.data.error}
+          </Alert>
+        ) : null}
+
+        <div className="grid gap-3 sm:grid-cols-3">
+          {CLEANUP_KINDS.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => setKind(item.key)}
+              className={
+                kind === item.key
+                  ? "rounded-xl border-2 border-rose-400 bg-rose-50 p-3 text-right"
+                  : "rounded-xl border border-ink-200 bg-white p-3 text-right transition hover:border-rose-300"
+              }
+            >
+              <span className="flex items-center gap-1.5 text-xs font-bold text-ink-800">
+                <Icon name={item.icon} className="h-4 w-4" />
+                {item.label}
+                <span className="ms-auto rounded-full bg-white px-2 py-0.5 text-[10px] font-bold text-ink-500 ring-1 ring-ink-200">
+                  {toPersianDigits(counts[item.key])}
+                </span>
+              </span>
+              <span className="mt-1 block text-[10px] leading-5 text-ink-500">
+                {item.description}
+              </span>
+            </button>
+          ))}
+        </div>
+
+        <Field label="محدوده حذف" htmlFor="cleanup-student">
+          <Select
+            id="cleanup-student"
+            value={studentId}
+            onChange={(event) => setStudentId(event.target.value)}
+          >
+            <option value="">همه اعضا</option>
+            {students.map((student) => (
+              <option key={student.id} value={student.id}>
+                {student.firstName} {student.lastName} — صندلی {student.seatNo}
+                {student.isActive ? "" : " (غیرفعال)"}
+              </option>
+            ))}
+          </Select>
+        </Field>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-rose-50/60 px-3 py-2.5">
+          <p className="text-[11px] leading-6 text-rose-700">
+            {selected.label} • {targetLabel} • {toPersianDigits(counts[kind])} رکورد
+          </p>
+          <Button
+            type="button"
+            variant="danger"
+            size="sm"
+            icon="trash"
+            onClick={() => setConfirmOpen(true)}
+            disabled={students.length === 0 && kind !== "payments" && kind !== "attendance"}
+          >
+            حذف
+          </Button>
+        </div>
+
+        <p className="text-[10px] leading-5 text-ink-400">
+          برای حذف یک رکورد خاص از صفحه همان بخش (پرداخت‌ها یا حضور) استفاده کنید.
+        </p>
+      </div>
+
+      <Modal
+        open={confirmOpen}
+        onClose={() => setConfirmOpen(false)}
+        title={`حذف ${selected.label}`}
+        description={targetLabel}
+        footer={
+          <>
+            <Button type="button" variant="ghost" onClick={() => setConfirmOpen(false)} disabled={busy}>
+              انصراف
+            </Button>
+            <Button
+              type="button"
+              variant="danger"
+              loading={busy}
+              icon="trash"
+              onClick={() => {
+                fetcher.submit(
+                  { intent: "purge", kind, studentId },
+                  { method: "post" },
+                );
+              }}
+            >
+              حذف قطعی
+            </Button>
+          </>
+        }
+      >
+        <Alert tone="warning">
+          {kind === "students"
+            ? "تمام اطلاعات این عضو، پرداخت‌ها و سوابق حضورش برای همیشه حذف می‌شود."
+            : "رکوردهای انتخاب‌شده برای همیشه حذف می‌شوند و قابل بازیابی نیستند."}
+        </Alert>
+        <p className="mt-3 text-xs leading-6 text-ink-600">
+          {selected.label} • {targetLabel} • {toPersianDigits(counts[kind])} رکورد
+        </p>
+      </Modal>
+    </Card>
+  );
+}

@@ -1,0 +1,796 @@
+import { env } from "cloudflare:workers";
+import type {
+  AdminSessionUser,
+  MembershipSnapshot,
+  RegistrationRequestDetail,
+  RegistrationRequestKind,
+  RegistrationRequestListItem,
+  RegistrationRequestStatus,
+} from "~/shared/types";
+import { SEAT_NUMBERS, hallForSeat } from "~/shared/seat-layout";
+import { logAudit } from "./audit";
+import { getStudent } from "./students";
+import { getSettings } from "./settings";
+
+export type RegistrationResult<T = void> =
+  | { ok: true; data: T }
+  | { ok: false; error: string; field?: string };
+
+export type ReceiptInput = {
+  mime: string;
+  size: number;
+  name: string;
+  /** Base64-encoded image bytes. */
+  data: string;
+};
+
+type RequestRow = {
+  id: string;
+  student_id: string;
+  kind: string;
+  seat_no: number;
+  note: string | null;
+  status: string;
+  admin_note: string | null;
+  membership_start: string | null;
+  membership_end: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  first_name: string;
+  last_name: string;
+  national_id: string;
+  current_seat_no: number;
+  has_receipt: number;
+};
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function isValidDateString(value: string): boolean {
+  if (!DATE_RE.test(value)) return false;
+  const [y, m, d] = value.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+function mapRequest(row: RequestRow): RegistrationRequestListItem {
+  return {
+    id: row.id,
+    studentId: row.student_id,
+    firstName: row.first_name,
+    lastName: row.last_name,
+    nationalId: row.national_id,
+    seatNo: row.seat_no,
+    currentSeatNo: row.current_seat_no,
+    kind: row.kind as RegistrationRequestKind,
+    status: row.status as RegistrationRequestStatus,
+    note: row.note,
+    adminNote: row.admin_note,
+    hasReceipt: Boolean(row.has_receipt),
+    membershipStart: row.membership_start,
+    membershipEnd: row.membership_end,
+    createdAt: row.created_at,
+    reviewedAt: row.reviewed_at,
+  };
+}
+
+/** Seats that are not free to request: approved seats plus pending requests. */
+export async function getTakenSeats(
+  excludeStudentId?: string,
+): Promise<number[]> {
+  const active = await env.DB.prepare(
+    `SELECT seat_no FROM students
+     WHERE is_active = 1 AND seat_no > 0 ${excludeStudentId ? "AND id <> ?" : ""}`,
+  )
+    .bind(...(excludeStudentId ? [excludeStudentId] : []))
+    .all<{ seat_no: number }>();
+  const pending = await env.DB.prepare(
+    `SELECT seat_no FROM registration_requests
+     WHERE status = 'pending' ${excludeStudentId ? "AND student_id <> ?" : ""}`,
+  )
+    .bind(...(excludeStudentId ? [excludeStudentId] : []))
+    .all<{ seat_no: number }>();
+  return [
+    ...new Set(
+      [...active.results, ...pending.results].map((row) => row.seat_no),
+    ),
+  ].sort((a, b) => a - b);
+}
+
+export async function isSeatAvailable(
+  seatNo: number,
+  excludeStudentId?: string,
+): Promise<boolean> {
+  const taken = await getTakenSeats(excludeStudentId);
+  return !taken.includes(seatNo);
+}
+
+export async function getPendingRequestCount(): Promise<number> {
+  const row = await env.DB.prepare(
+    "SELECT COUNT(*) AS total FROM registration_requests WHERE status = 'pending'",
+  ).first<{ total: number }>();
+  return row?.total ?? 0;
+}
+
+export async function listRegistrationRequests(
+  filters: { status?: RegistrationRequestStatus | "all"; studentId?: string } = {},
+): Promise<RegistrationRequestListItem[]> {
+  const where: string[] = ["1 = 1"];
+  const params: Array<string> = [];
+  if (filters.status && filters.status !== "all") {
+    where.push("r.status = ?");
+    params.push(filters.status);
+  }
+  if (filters.studentId) {
+    where.push("r.student_id = ?");
+    params.push(filters.studentId);
+  }
+
+  const result = await env.DB.prepare(
+    `SELECT r.id, r.student_id, r.kind, r.seat_no, r.note, r.status, r.admin_note,
+            r.membership_start, r.membership_end, r.reviewed_by, r.reviewed_at,
+            r.created_at, r.updated_at,
+            s.first_name, s.last_name, s.national_id, s.seat_no AS current_seat_no,
+            (SELECT 1 FROM receipt_files f WHERE f.request_id = r.id) AS has_receipt
+     FROM registration_requests r
+     JOIN students s ON s.id = r.student_id
+     WHERE ${where.join(" AND ")}
+     ORDER BY CASE r.status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END,
+              r.created_at DESC
+     LIMIT 200`,
+  )
+    .bind(...params)
+    .all<RequestRow>();
+
+  return result.results.map(mapRequest);
+}
+
+export async function getRegistrationRequest(
+  id: string,
+): Promise<RegistrationRequestDetail | null> {
+  const row = await env.DB.prepare(
+    `SELECT r.id, r.student_id, r.kind, r.seat_no, r.note, r.status, r.admin_note,
+            r.membership_start, r.membership_end, r.reviewed_by, r.reviewed_at,
+            r.created_at, r.updated_at,
+            s.first_name, s.last_name, s.national_id, s.phone, s.grade, s.school,
+            s.seat_no AS current_seat_no,
+            CASE WHEN f.request_id IS NULL THEN 0 ELSE 1 END AS has_receipt,
+            f.mime AS receipt_mime, f.size AS receipt_size, f.file_name AS receipt_name
+     FROM registration_requests r
+     JOIN students s ON s.id = r.student_id
+     LEFT JOIN receipt_files f ON f.request_id = r.id
+     WHERE r.id = ?`,
+  )
+    .bind(id)
+    .first<RequestRow & {
+      phone: string | null;
+      grade: string | null;
+      school: string | null;
+      receipt_mime: string | null;
+      receipt_size: number | null;
+      receipt_name: string | null;
+    }>();
+  if (!row) return null;
+  return {
+    ...mapRequest(row),
+    phone: row.phone,
+    grade: row.grade,
+    school: row.school,
+    receiptMime: row.receipt_mime,
+    receiptSize: row.receipt_size,
+    receiptName: row.receipt_name,
+    reviewedBy: row.reviewed_by,
+  };
+}
+
+export async function getMembership(
+  studentId: string,
+): Promise<MembershipSnapshot | null> {
+  const row = await env.DB.prepare(
+    `SELECT seat_no, membership_start, membership_end, card_token
+     FROM students WHERE id = ?`,
+  )
+    .bind(studentId)
+    .first<{
+      seat_no: number;
+      membership_start: string | null;
+      membership_end: string | null;
+      card_token: string | null;
+    }>();
+  if (!row) return null;
+  return {
+    seatNo: row.seat_no,
+    start: row.membership_start,
+    end: row.membership_end,
+    cardToken: row.card_token,
+  };
+}
+
+export async function createRegistrationRequest(
+  input: {
+    studentId: string;
+    seatNo: number;
+    note: string | null;
+    receipt: ReceiptInput;
+  },
+  ip?: string,
+): Promise<RegistrationResult<{ id: string }>> {
+  const student = await getStudent(input.studentId);
+  if (!student) return { ok: false, error: "عضو پیدا نشد." };
+  if (!student.isActive) {
+    return { ok: false, error: "حساب شما غیرفعال است." };
+  }
+
+  // Members can only request an existing seat in one of the three study halls.
+  // Olympiad seats and numbers outside the workbook are admin-only.
+  if (!SEAT_NUMBERS.includes(input.seatNo)) {
+    return {
+      ok: false,
+      error: "فقط شماره صندلی‌های موجود در نقشه سالن‌ها قابل درخواست است.",
+      field: "seatNo",
+    };
+  }
+  if (
+    hallForSeat(input.seatNo) === "olympiad" &&
+    input.seatNo !== student.seatNo
+  ) {
+    return {
+      ok: false,
+      error: "صندلی سالن المپیاد فقط توسط مدیر قابل اختصاص است.",
+      field: "seatNo",
+    };
+  }
+
+  const settings = await getSettings();
+  const requestedHall = hallForSeat(input.seatNo);
+  if (
+    requestedHall &&
+    settings.disabledSeatHalls.includes(requestedHall) &&
+    input.seatNo !== student.seatNo
+  ) {
+    return {
+      ok: false,
+      error: "انتخاب صندلی در این سالن موقتاً توسط مدیر محدود شده است.",
+      field: "seatNo",
+    };
+  }
+
+  const pending = await env.DB.prepare(
+    "SELECT id FROM registration_requests WHERE student_id = ? AND status = 'pending' LIMIT 1",
+  )
+    .bind(input.studentId)
+    .first<{ id: string }>();
+  if (pending) {
+    return {
+      ok: false,
+      error: "شما یک درخواست در انتظار بررسی دارید. تا تعیین وضعیت آن صبر کنید.",
+    };
+  }
+
+  if (!(await isSeatAvailable(input.seatNo, input.studentId))) {
+    return {
+      ok: false,
+      error: "این شماره صندلی اکنون رزرو شده است. صندلی دیگری انتخاب کنید.",
+      field: "seatNo",
+    };
+  }
+
+  const now = new Date().toISOString();
+  const id = crypto.randomUUID();
+  const kind: RegistrationRequestKind =
+    student.seatNo > 0 || student.membershipEnd ? "renew" : "new";
+
+  try {
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO registration_requests
+         (id, student_id, kind, seat_no, note, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      ).bind(
+        id,
+        input.studentId,
+        kind,
+        input.seatNo,
+        input.note,
+        now,
+        now,
+      ),
+      env.DB.prepare(
+        `INSERT INTO receipt_files
+         (request_id, mime, size, file_name, data, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        id,
+        input.receipt.mime,
+        input.receipt.size,
+        input.receipt.name,
+        input.receipt.data,
+        now,
+      ),
+    ]);
+  } catch (error) {
+    console.error("createRegistrationRequest failed", error);
+    const message = String(error);
+    if (
+      message.includes("registration_requests_pending_uq") ||
+      message.includes("UNIQUE constraint failed")
+    ) {
+      return {
+        ok: false,
+        error: "شما یک درخواست در انتظار بررسی دارید. تا تعیین وضعیت آن صبر کنید.",
+      };
+    }
+    return {
+      ok: false,
+      error: "ثبت درخواست با خطا مواجه شد. حجم تصویر را کمتر کنید و دوباره تلاش کنید.",
+    };
+  }
+
+  await logAudit({
+    actor: {
+      role: "student",
+      studentId: input.studentId,
+      username: student.nationalId,
+      displayName: `${student.firstName} ${student.lastName}`,
+    },
+    action: "registration.create",
+    targetType: "registration_request",
+    targetId: id,
+    after: { seatNo: input.seatNo, kind },
+    ip,
+  });
+
+  return { ok: true, data: { id } };
+}
+
+function randomDigits(length: number): string {
+  let out = "";
+  while (out.length < length) {
+    const bytes = crypto.getRandomValues(new Uint8Array(length));
+    for (const byte of bytes) {
+      // Rejection sampling keeps every digit equally likely.
+      if (byte < 250 && out.length < length) out += String(byte % 10);
+    }
+  }
+  return out;
+}
+
+export function generateCardToken(): string {
+  return randomDigits(24);
+}
+
+/**
+ * Returns the permanent card token, creating one the first time a member with
+ * an approved seat opens their card. Legacy members (created before cards
+ * existed) get their token here too.
+ */
+export async function ensureCardToken(
+  studentId: string,
+): Promise<string | null> {
+  const row = await env.DB.prepare(
+    "SELECT seat_no, card_token FROM students WHERE id = ?",
+  )
+    .bind(studentId)
+    .first<{ seat_no: number; card_token: string | null }>();
+  if (!row) return null;
+  if (row.card_token) return row.card_token;
+  if (row.seat_no <= 0) return null;
+
+  const token = generateCardToken();
+  await env.DB.prepare(
+    "UPDATE students SET card_token = ?, updated_at = ? WHERE id = ? AND card_token IS NULL",
+  )
+    .bind(token, new Date().toISOString(), studentId)
+    .run();
+
+  const after = await env.DB.prepare(
+    "SELECT card_token FROM students WHERE id = ?",
+  )
+    .bind(studentId)
+    .first<{ card_token: string | null }>();
+  return after?.card_token ?? token;
+}
+
+export type ActiveCardStudent = {
+  id: string;
+  firstName: string;
+  lastName: string;
+  nationalId: string;
+  seatNo: number;
+  grade: string | null;
+  school: string | null;
+  membershipStart: string | null;
+  membershipEnd: string | null;
+  token: string;
+};
+
+/**
+ * All active, seated members with their permanent card tokens — used by the
+ * bulk membership-card print sheet. Legacy members who never opened their card
+ * receive a token here in one batch so the whole sheet can be printed at once.
+ */
+export async function listActiveCardStudents(): Promise<ActiveCardStudent[]> {
+  const rows = await env.DB.prepare(
+    `SELECT id, national_id, first_name, last_name, seat_no, grade, school,
+            membership_start, membership_end, card_token
+     FROM students
+     WHERE is_active = 1 AND seat_no > 0
+     ORDER BY seat_no`,
+  ).all<{
+    id: string;
+    national_id: string;
+    first_name: string;
+    last_name: string;
+    seat_no: number;
+    grade: string | null;
+    school: string | null;
+    membership_start: string | null;
+    membership_end: string | null;
+    card_token: string | null;
+  }>();
+
+  const newTokens = new Map<string, string>();
+  const updates = [];
+  const now = new Date().toISOString();
+  for (const row of rows.results) {
+    if (row.card_token) continue;
+    const token = generateCardToken();
+    newTokens.set(row.id, token);
+    updates.push(
+      env.DB.prepare(
+        "UPDATE students SET card_token = ?, updated_at = ? WHERE id = ? AND card_token IS NULL",
+      ).bind(token, now, row.id),
+    );
+  }
+  if (updates.length > 0) await env.DB.batch(updates);
+
+  return rows.results
+    .map((row) => ({
+      id: row.id,
+      firstName: row.first_name,
+      lastName: row.last_name,
+      nationalId: row.national_id,
+      seatNo: row.seat_no,
+      grade: row.grade,
+      school: row.school,
+      membershipStart: row.membership_start,
+      membershipEnd: row.membership_end,
+      token: row.card_token ?? newTokens.get(row.id) ?? "",
+    }))
+    .filter((student) => student.token.length > 0);
+}
+
+export async function approveRegistrationRequest(
+  id: string,
+  range: { start: string; end: string },
+  payment: { amount: number; paidOn: string; note: string | null },
+  admin: AdminSessionUser,
+  ip?: string,
+): Promise<RegistrationResult<{ cardToken: string }>> {
+  const request = await getRegistrationRequest(id);
+  if (!request) return { ok: false, error: "درخواست پیدا نشد." };
+  if (request.status !== "pending") {
+    return { ok: false, error: "این درخواست قبلاً بررسی شده است." };
+  }
+  if (!isValidDateString(range.start) || !isValidDateString(range.end)) {
+    return { ok: false, error: "بازه اعتبار نامعتبر است." };
+  }
+  if (range.end < range.start) {
+    return { ok: false, error: "تاریخ پایان باید بعد از تاریخ شروع باشد." };
+  }
+  if (!isValidDateString(payment.paidOn)) {
+    return { ok: false, error: "تاریخ پرداخت نامعتبر است." };
+  }
+  if (!Number.isInteger(payment.amount) || payment.amount <= 0) {
+    return { ok: false, error: "مبلغ پرداختی باید بزرگ‌تر از صفر باشد." };
+  }
+
+  if (!(await isSeatAvailable(request.seatNo, request.studentId))) {
+    return {
+      ok: false,
+      error: "این صندلی در این فاصله توسط عضو دیگری رزرو شده است. درخواست را رد کنید یا صندلی را تغییر دهید.",
+    };
+  }
+
+  const student = await getStudent(request.studentId);
+  if (!student) return { ok: false, error: "عضو پیدا نشد." };
+
+  const cardToken = student.cardToken ?? generateCardToken();
+  const paymentId = crypto.randomUUID();
+  const now = new Date().toISOString();
+
+  // Claim the request first: only one reviewer can move it out of "pending".
+  // The remaining writes run only after the claim succeeds, so a double click
+  // or two admins approving at once cannot create a second payment.
+  const claim = await env.DB.prepare(
+    `UPDATE registration_requests
+     SET status = 'approved', membership_start = ?, membership_end = ?,
+         admin_note = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ?
+     WHERE id = ? AND status = 'pending'`,
+  )
+    .bind(
+      range.start,
+      range.end,
+      request.adminNote,
+      admin.displayName,
+      now,
+      now,
+      id,
+    )
+    .run();
+
+  if ((claim.meta?.changes ?? 0) === 0) {
+    return { ok: false, error: "این درخواست قبلاً بررسی شده است." };
+  }
+
+  try {
+    await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE students
+         SET seat_no = ?, membership_start = ?, membership_end = ?,
+             card_token = COALESCE(card_token, ?), updated_at = ?
+         WHERE id = ?`,
+      ).bind(
+        request.seatNo,
+        range.start,
+        range.end,
+        cardToken,
+        now,
+        request.studentId,
+      ),
+      env.DB.prepare(
+        `INSERT INTO payments (id, student_id, amount, paid_on, note, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        paymentId,
+        request.studentId,
+        payment.amount,
+        payment.paidOn,
+        payment.note,
+        admin.adminId,
+        now,
+      ),
+    ]);
+  } catch (error) {
+    console.error("approveRegistrationRequest failed", error);
+    // Put the request back so the admin can retry (for example after freeing
+    // the seat); the claim above is otherwise left approved without a payment.
+    await env.DB.prepare(
+      `UPDATE registration_requests
+       SET status = 'pending', reviewed_by = NULL, reviewed_at = NULL, updated_at = ?
+       WHERE id = ? AND status = 'approved'`,
+    )
+      .bind(now, id)
+      .run();
+    return {
+      ok: false,
+      error: "تایید درخواست با خطا مواجه شد. ممکن است شماره صندلی تکراری باشد.",
+    };
+  }
+
+  await logAudit({
+    actor: admin,
+    action: "registration.approve",
+    targetType: "registration_request",
+    targetId: id,
+    before: { status: request.status, seatNo: request.seatNo },
+    after: { status: "approved", ...range, cardToken, paymentId, payment },
+    ip,
+  });
+
+  return { ok: true, data: { cardToken } };
+}
+
+export async function rejectRegistrationRequest(
+  id: string,
+  note: string,
+  admin: AdminSessionUser,
+  ip?: string,
+): Promise<RegistrationResult> {
+  const request = await getRegistrationRequest(id);
+  if (!request) return { ok: false, error: "درخواست پیدا نشد." };
+  if (request.status !== "pending") {
+    return { ok: false, error: "این درخواست قبلاً بررسی شده است." };
+  }
+  const trimmed = note.trim();
+  if (trimmed.length < 3) {
+    return {
+      ok: false,
+      error: "برای رد درخواست، توضیح کوتاهی بنویسید.",
+      field: "adminNote",
+    };
+  }
+
+  const now = new Date().toISOString();
+  const rejected = await env.DB.prepare(
+    `UPDATE registration_requests
+     SET status = 'rejected', admin_note = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ?
+     WHERE id = ? AND status = 'pending'`,
+  )
+    .bind(trimmed, admin.displayName, now, now, id)
+    .run();
+  if ((rejected.meta?.changes ?? 0) === 0) {
+    return { ok: false, error: "این درخواست قبلاً بررسی شده است." };
+  }
+
+  await logAudit({
+    actor: admin,
+    action: "registration.reject",
+    targetType: "registration_request",
+    targetId: id,
+    before: { status: request.status },
+    after: { status: "rejected", note: trimmed },
+    ip,
+  });
+
+  return { ok: true, data: undefined };
+}
+
+export async function cancelRegistrationRequest(
+  id: string,
+  studentId: string,
+  ip?: string,
+): Promise<RegistrationResult> {
+  const request = await getRegistrationRequest(id);
+  if (!request || request.studentId !== studentId) {
+    return { ok: false, error: "درخواست پیدا نشد." };
+  }
+  if (request.status !== "pending") {
+    return { ok: false, error: "فقط درخواست در انتظار بررسی قابل لغو است." };
+  }
+
+  const now = new Date().toISOString();
+  const cancelled = await env.DB.prepare(
+    "UPDATE registration_requests SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'pending'",
+  )
+    .bind(now, id)
+    .run();
+  if ((cancelled.meta?.changes ?? 0) === 0) {
+    return {
+      ok: false,
+      error: "این درخواست دیگر قابل لغو نیست؛ وضعیت آن تغییر کرده است.",
+    };
+  }
+  await env.DB.prepare("DELETE FROM receipt_files WHERE request_id = ?")
+    .bind(id)
+    .run();
+
+  await logAudit({
+    actor: {
+      role: "student",
+      studentId,
+      username: request.nationalId,
+      displayName: `${request.firstName} ${request.lastName}`,
+    },
+    action: "registration.cancel",
+    targetType: "registration_request",
+    targetId: id,
+    ip,
+  });
+
+  return { ok: true, data: undefined };
+}
+
+export async function updateStudentMembership(
+  studentId: string,
+  range: { start: string; end: string },
+  admin: AdminSessionUser,
+  ip?: string,
+): Promise<RegistrationResult<{ cardToken: string }>> {
+  if (!isValidDateString(range.start) || !isValidDateString(range.end)) {
+    return { ok: false, error: "بازه اعتبار نامعتبر است." };
+  }
+  if (range.end < range.start) {
+    return { ok: false, error: "تاریخ پایان باید بعد از تاریخ شروع باشد." };
+  }
+
+  const student = await getStudent(studentId);
+  if (!student) return { ok: false, error: "عضو پیدا نشد." };
+
+  const cardToken = student.cardToken ?? generateCardToken();
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `UPDATE students
+     SET membership_start = ?, membership_end = ?,
+         card_token = COALESCE(card_token, ?), updated_at = ?
+     WHERE id = ?`,
+  )
+    .bind(range.start, range.end, cardToken, now, studentId)
+    .run();
+
+  await logAudit({
+    actor: admin,
+    action: "student.membership",
+    targetType: "student",
+    targetId: studentId,
+    before: {
+      membershipStart: student.membershipStart,
+      membershipEnd: student.membershipEnd,
+    },
+    after: { ...range, cardToken },
+    ip,
+  });
+
+  return { ok: true, data: { cardToken } };
+}
+
+export async function getReceipt(requestId: string): Promise<{
+  mime: string;
+  size: number;
+  name: string | null;
+  data: string;
+} | null> {
+  const row = await env.DB.prepare(
+    "SELECT mime, size, file_name, data FROM receipt_files WHERE request_id = ?",
+  )
+    .bind(requestId)
+    .first<{
+      mime: string;
+      size: number;
+      file_name: string | null;
+      data: string;
+    }>();
+  if (!row) return null;
+  return {
+    mime: row.mime,
+    size: row.size,
+    name: row.file_name,
+    data: row.data,
+  };
+}
+
+export type CardStudent = {
+  id: string;
+  firstName: string;
+  lastName: string;
+  nationalId: string;
+  seatNo: number;
+  grade: string | null;
+  school: string | null;
+  membershipStart: string | null;
+  membershipEnd: string | null;
+  cardToken: string;
+};
+
+export async function getStudentByCardToken(
+  token: string,
+): Promise<CardStudent | null> {
+  if (!/^[0-9]{16,40}$/.test(token)) return null;
+  const row = await env.DB.prepare(
+    `SELECT id, first_name, last_name, national_id, seat_no, grade, school,
+            membership_start, membership_end, card_token, is_active
+     FROM students WHERE card_token = ?`,
+  )
+    .bind(token)
+    .first<{
+      id: string;
+      first_name: string;
+      last_name: string;
+      national_id: string;
+      seat_no: number;
+      grade: string | null;
+      school: string | null;
+      membership_start: string | null;
+      membership_end: string | null;
+      card_token: string;
+      is_active: number;
+    }>();
+  if (!row || !row.is_active) return null;
+  return {
+    id: row.id,
+    firstName: row.first_name,
+    lastName: row.last_name,
+    nationalId: row.national_id,
+    seatNo: row.seat_no,
+    grade: row.grade,
+    school: row.school,
+    membershipStart: row.membership_start,
+    membershipEnd: row.membership_end,
+    cardToken: row.card_token,
+  };
+}

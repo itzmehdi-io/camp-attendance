@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "camp",
+  "compatibility_date": "2026-11-01",
+  "main": "./workers/app.ts",
+  "compatibility_flags": ["nodejs_compat"],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "camp_attendance",
+      // بعد از اجرای `npx wrangler d1 create camp_attendance` شناسهٔ دیتابیس خودتان را اینجا قرار دهید.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "drizzle"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "LIVE", "class_name": "LiveAttendanceDO" },
+      { "name": "RATE_LIMIT", "class_name": "RateLimiterDO" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["LiveAttendanceDO", "RateLimiterDO"]
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}

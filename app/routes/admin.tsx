@@ -1,0 +1,65 @@
+import type { Route } from "./+types/admin";
+import { Outlet } from "react-router";
+import { requireAdmin } from "~/.server/guards";
+import { getSettings } from "~/.server/services/settings";
+import { getPendingRequestCount } from "~/.server/services/registrations";
+import { getPendingPunchCount } from "~/.server/services/attendance";
+import { todayLocalDate } from "~/shared/date";
+import { PortalShell, type NavItem } from "~/components/shell";
+import { OnboardingProvider } from "~/components/onboarding";
+import {
+  ADMIN_SLIDES,
+  ADMIN_STEPS,
+} from "~/components/onboarding/admin-steps";
+
+export async function loader({ request }: Route.LoaderArgs) {
+  const user = await requireAdmin(request);
+  const settings = await getSettings();
+  const [pendingRequests, pendingPunches] = await Promise.all([
+    getPendingRequestCount(),
+    getPendingPunchCount(todayLocalDate(settings.timezone)),
+  ]);
+  return {
+    user,
+    campName: settings.campName,
+    pendingRequests,
+    pendingPunches,
+  };
+}
+
+const NAV: NavItem[] = [
+  { to: "/admin", label: "داشبورد", icon: "home", end: true },
+  { to: "/admin/students", label: "اعضا", icon: "users" },
+  { to: "/admin/requests", label: "درخواست‌ها", icon: "ticket" },
+  { to: "/admin/attendance", label: "حضور", icon: "clock" },
+  { to: "/admin/seats", label: "صندلی‌ها", icon: "seat" },
+  { to: "/admin/payments", label: "پرداخت‌ها", icon: "card" },
+  { to: "/admin/reports", label: "گزارش‌ها", icon: "clipboard" },
+  { to: "/admin/messages", label: "پیام ها", icon: "message" },
+  { to: "/admin/settings", label: "تنظیمات", icon: "settings" },
+  { to: "/admin/admins", label: "مدیران", icon: "shield" },
+  { to: "/admin/audit", label: "رویدادها", icon: "log" },
+];
+
+export default function AdminLayout({ loaderData }: Route.ComponentProps) {
+  const { user, campName, pendingRequests, pendingPunches } = loaderData;
+  const nav = NAV.map((item) => {
+    if (item.to === "/admin/requests") return { ...item, badge: pendingRequests };
+    if (item.to === "/admin/attendance") return { ...item, badge: pendingPunches };
+    return item;
+  });
+  return (
+    <OnboardingProvider
+      role="admin"
+      userId={user.adminId}
+      isOwner={user.isPrimary}
+      steps={ADMIN_STEPS}
+      slides={ADMIN_SLIDES}
+      homePath="/admin"
+    >
+      <PortalShell user={user} nav={nav} campName={campName}>
+        <Outlet />
+      </PortalShell>
+    </OnboardingProvider>
+  );
+}

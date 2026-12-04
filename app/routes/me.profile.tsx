@@ -1,0 +1,140 @@
+import type { Route } from "./+types/me.profile";
+import { useState } from "react";
+import { requireStudent } from "~/.server/guards";
+import { getStudent } from "~/.server/services/students";
+import { formatJalali } from "~/shared/date";
+import { toPersianDigits } from "~/shared/persian";
+import type { ReactNode } from "react";
+import { Badge, Button, Card, CardHeader, Modal, PageHeader, Toast } from "~/components/ui";
+import { Icon } from "~/components/icons";
+import { formatNationalId } from "~/lib/format";
+import { PhoneNumber } from "~/components/phone-number";
+import { ChangePasswordForm } from "~/components/change-password-form";
+
+export async function loader({ request }: Route.LoaderArgs) {
+  const user = await requireStudent(request);
+  const student = await getStudent(user.studentId);
+  return { student };
+}
+
+export function meta() {
+  return [{ title: "پروفایل من | سامانه هوشمند حضور و غیاب" }];
+}
+
+export default function StudentProfile({ loaderData }: Route.ComponentProps) {
+  const [passwordOpen, setPasswordOpen] = useState(false);
+  const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
+  const student = loaderData.student;
+  if (!student) {
+    return (
+      <Card className="p-6 text-center text-sm text-ink-600">
+        اطلاعات پروفایل یافت نشد.
+      </Card>
+    );
+  }
+
+  const rows: Array<{ label: string; value: ReactNode; icon: Parameters<typeof Icon>[0]["name"] }> = [
+    { label: "نام", value: student.firstName, icon: "user" },
+    { label: "نام خانوادگی", value: student.lastName, icon: "user" },
+    { label: "کد ملی", value: formatNationalId(student.nationalId), icon: "shield" },
+    { label: "شماره صندلی", value: toPersianDigits(student.seatNo), icon: "seat" },
+    { label: "شماره تماس", value: <PhoneNumber value={student.phone} />, icon: "phone" },
+    { label: "پایه تحصیلی", value: student.grade ?? "—", icon: "school" },
+    { label: "مدرسه", value: student.school ?? "—", icon: "school" },
+  ];
+
+  return (
+    <div>
+      <PageHeader
+        title="پروفایل من"
+        description="اطلاعات ثبت‌شده شما در سامانه کمپ"
+        actions={<Badge tone="green" dot>عضو فعال</Badge>}
+      />
+
+      <Card className="overflow-hidden" data-tour-id="profile-card">
+        <CardHeader title="اطلاعات شخصی" icon="user" />
+        <dl className="grid grid-cols-1 gap-px bg-ink-100 sm:grid-cols-2">
+          {rows.map((row) => (
+            <div key={row.label} className="flex items-center gap-3 bg-white px-4 py-3.5">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brand-50 text-brand-700">
+                <Icon name={row.icon} className="h-4 w-4" />
+              </span>
+              <div className="min-w-0">
+                <dt className="text-[10px] font-medium text-ink-400">{row.label}</dt>
+                <dd className="truncate text-sm font-semibold text-ink-800 tabular">{row.value}</dd>
+              </div>
+            </div>
+          ))}
+        </dl>
+      </Card>
+
+      <Card className="mt-4 overflow-hidden" data-tour-id="profile-security">
+        <CardHeader title="وضعیت حساب" icon="shield" />
+        <div className="divide-y divide-ink-100">
+          <div className="flex items-center justify-between gap-2 px-4 py-3">
+            <span className="text-xs text-ink-600">نام کاربری</span>
+            <span className="text-xs font-semibold text-ink-800 tabular">
+              {formatNationalId(student.username)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2 px-4 py-3">
+            <span className="text-xs text-ink-600">رمز عبور</span>
+            <Badge tone={student.isDefaultPassword ? "amber" : "green"}>
+              {student.isDefaultPassword ? "پیش‌فرض (کد ملی)" : "تغییر یافته"}
+            </Badge>
+          </div>
+          <div className="flex items-center justify-between gap-2 px-4 py-3">
+            <span className="text-xs text-ink-600">آخرین ورود</span>
+            <span className="text-xs text-ink-500">
+              {student.lastLoginAt
+                ? formatJalali(student.lastLoginAt.slice(0, 10), "weekday")
+                : "—"}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2 px-4 py-3">
+            <span className="text-xs text-ink-600">تاریخ عضویت</span>
+            <span className="text-xs text-ink-500">
+              {formatJalali(student.createdAt.slice(0, 10))}
+            </span>
+          </div>
+        </div>
+        <div className="border-t border-ink-100 p-3">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="w-full"
+            icon="lock"
+            onClick={() => setPasswordOpen(true)}
+          >
+            تغییر رمز
+          </Button>
+        </div>
+      </Card>
+
+      <p className="mt-4 text-[10px] leading-5 text-ink-400">
+        برای ویرایش اطلاعات شخصی با مدیر کمپ تماس بگیرید.
+      </p>
+
+      <Modal
+        open={passwordOpen}
+        onClose={() => setPasswordOpen(false)}
+        title="تغییر رمز عبور"
+        description="برای امنیت حساب، رمز پیش‌فرض را به یک رمز قوی تغییر دهید."
+      >
+        <ChangePasswordForm
+          action="/me/password"
+          onSuccess={(message) => {
+            setPasswordOpen(false);
+            setPasswordSuccess(message ?? "رمز عبور تغییر کرد.");
+          }}
+        />
+      </Modal>
+      {passwordSuccess ? (
+        <Toast key={passwordSuccess} tone="success">
+          {passwordSuccess}
+        </Toast>
+      ) : null}
+    </div>
+  );
+}

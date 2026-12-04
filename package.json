@@ -1,0 +1,48 @@
+{
+  "name": "camp-attendance",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "react-router dev",
+    "build": "react-router build",
+    "preview": "react-router build && vite preview",
+    "deploy": "npm run build && wrangler deploy",
+    "cf-typegen": "wrangler types",
+    "typecheck": "wrangler types && react-router typegen && tsc -b",
+    "db:migrate:local": "wrangler d1 migrations apply camp_attendance --local",
+    "db:migrate:remote": "wrangler d1 migrations apply camp_attendance --remote",
+    "db:backup": "node scripts/backup-d1.ts",
+    "admin:create": "node scripts/create-admin.ts",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fontsource-variable/vazirmatn": "^5.2.8",
+    "fflate": "^0.8.2",
+    "isbot": "^5.1.36",
+    "jalaali-js": "^1.2.7",
+    "jsbarcode": "^3.12.3",
+    "qrcode.react": "^4.2.0",
+    "react": "^19.2.6",
+    "react-dom": "^19.2.6",
+    "react-router": "7.16.0",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^1.29.1",
+    "@react-router/dev": "7.16.0",
+    "@tailwindcss/vite": "^4.2.2",
+    "@types/jsbarcode": "^3.11.4",
+    "@types/node": "^22",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "tailwindcss": "^4.2.2",
+    "typescript": "^5.9.3",
+    "vite": "^8.0.3",
+    "vitest": "^3.2.4",
+    "wrangler": "^4.75.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261116.1": true
+  }
+}

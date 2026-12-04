@@ -1,0 +1,70 @@
+import type { Route } from "./+types/me.payments";
+import { requireStudent } from "~/.server/guards";
+import { getStudentPayments } from "~/.server/services/payments";
+import { formatJalali } from "~/shared/date";
+import { toPersianDigits } from "~/shared/persian";
+import { Badge, Card, CardHeader, EmptyState, PageHeader, Stat } from "~/components/ui";
+import { formatToman } from "~/lib/format";
+
+export async function loader({ request }: Route.LoaderArgs) {
+  const user = await requireStudent(request);
+  const payments = await getStudentPayments(user.studentId);
+  const total = payments.reduce((sum, p) => sum + p.amount, 0);
+  return { payments, total };
+}
+
+export function meta() {
+  return [{ title: "پرداخت‌ها | سامانه هوشمند حضور و غیاب" }];
+}
+
+export default function StudentPayments({ loaderData }: Route.ComponentProps) {
+  const { payments, total } = loaderData;
+  const thisYear = payments
+    .filter((p) => p.paidOn.slice(0, 4) === new Date().toISOString().slice(0, 4))
+    .reduce((sum, p) => sum + p.amount, 0);
+
+  return (
+    <div>
+      <PageHeader
+        title="پرداخت‌های من"
+        description="سوابق پرداخت‌های ثبت‌شده توسط مدیریت کمپ"
+      />
+
+      <div className="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
+        <Stat label="مجموع پرداخت‌ها" value={formatToman(total)} icon="card" tone="green" />
+        <Stat label="تعداد پرداخت" value={toPersianDigits(payments.length)} icon="list" tone="sky" />
+        <Stat label="سال جاری" value={formatToman(thisYear)} icon="calendar" tone="brand" />
+      </div>
+
+      <Card className="overflow-hidden" data-tour-id="payments-card">
+        <CardHeader title="فهرست پرداخت‌ها" description="جدیدترین در ابتدا" icon="card" />
+        {payments.length === 0 ? (
+          <EmptyState
+            title="پرداختی ثبت نشده است"
+            description="در صورت پرداخت، مدیر کمپ آن را در این بخش ثبت می‌کند."
+            icon="card"
+          />
+        ) : (
+          <ul className="divide-y divide-ink-100">
+            {payments.map((payment) => (
+              <li key={payment.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3.5 sm:px-5">
+                <div>
+                  <p className="text-sm font-extrabold text-ink-900">{formatToman(payment.amount)}</p>
+                  <p className="mt-0.5 text-[11px] text-ink-500">{formatJalali(payment.paidOn, "weekday")}</p>
+                  {payment.note ? (
+                    <p className="mt-1 text-[11px] leading-5 text-ink-400">{payment.note}</p>
+                  ) : null}
+                </div>
+                <Badge tone="green">ثبت شده</Badge>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+
+      <p className="mt-4 text-[10px] leading-5 text-ink-400">
+        در صورت مشاهده اختلاف در مبالغ، با مدیر کمپ تماس بگیرید.
+      </p>
+    </div>
+  );
+}

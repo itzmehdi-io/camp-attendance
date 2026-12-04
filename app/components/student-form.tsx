@@ -1,0 +1,167 @@
+import { Form, Link } from "react-router";
+import type { AppSettings } from "~/shared/types";
+import { SchoolInput } from "~/components/school-input";
+import {
+  Alert,
+  Button,
+  Card,
+  CardHeader,
+  Field,
+  Input,
+  Select,
+  buttonClass,
+} from "~/components/ui";
+
+export type StudentFormValues = {
+  nationalId?: string;
+  firstName: string;
+  lastName: string;
+  phone: string;
+  grade: string;
+  school: string;
+  seatNo: string;
+};
+
+export function StudentForm({
+  mode,
+  values,
+  fieldErrors,
+  settings,
+  error,
+  busy,
+}: {
+  mode: "create" | "edit";
+  values: StudentFormValues;
+  fieldErrors?: Record<string, string>;
+  settings: AppSettings;
+  error?: string;
+  busy?: boolean;
+}) {
+  return (
+    <Form method="post" className="space-y-4">
+      {error ? <Alert tone="error">{error}</Alert> : null}
+
+      <Card className="overflow-hidden">
+        <CardHeader
+          title="اطلاعات هویتی"
+          description={
+            mode === "create"
+              ? "نام کاربری و رمز اولیه اعضا همان کد ملی خواهد بود."
+              : "کد ملی توسط مدیر قابل تغییر است."
+          }
+          icon="user"
+        />
+        <div className="grid gap-3.5 p-4 sm:grid-cols-2 sm:p-5">
+          <Field label="نام" htmlFor="firstName" required error={fieldErrors?.firstName}>
+            <Input
+              id="firstName"
+              name="firstName"
+              defaultValue={values.firstName}
+              placeholder="مثلاً علی"
+              invalid={Boolean(fieldErrors?.firstName)}
+              required
+            />
+          </Field>
+          <Field label="نام خانوادگی" htmlFor="lastName" required error={fieldErrors?.lastName}>
+            <Input
+              id="lastName"
+              name="lastName"
+              defaultValue={values.lastName}
+              placeholder="مثلاً رضایی"
+              invalid={Boolean(fieldErrors?.lastName)}
+              required
+            />
+          </Field>
+
+          {mode === "create" ? (
+            <Field
+              label="کد ملی (نام کاربری)"
+              htmlFor="nationalId"
+              required
+              error={fieldErrors?.nationalId}
+              hint="۱۰ رقم، بدون خط تیره. عدد فارسی هم پذیرفته می‌شود."
+            >
+              <Input
+                id="nationalId"
+                name="nationalId"
+                defaultValue={values.nationalId ?? ""}
+                placeholder="0012345678"
+                dir="ltr"
+                className="text-left tabular"
+                inputMode="numeric"
+                invalid={Boolean(fieldErrors?.nationalId)}
+                required
+              />
+            </Field>
+          ) : null}
+
+          <Field label="شماره تماس" htmlFor="phone" error={fieldErrors?.phone} hint="اختیاری، با ۰۹ شروع شود.">
+            <Input
+              id="phone"
+              name="phone"
+              defaultValue={values.phone}
+              placeholder="09121234567"
+              dir="ltr"
+              className="text-left tabular"
+              inputMode="tel"
+              invalid={Boolean(fieldErrors?.phone)}
+            />
+          </Field>
+        </div>
+      </Card>
+
+      <Card className="overflow-hidden">
+        <CardHeader title="اطلاعات تحصیلی و صندلی" icon="school" />
+        <div className="grid gap-3.5 p-4 sm:grid-cols-2 sm:p-5">
+          <Field label="پایه تحصیلی" htmlFor="grade" error={fieldErrors?.grade}>
+            <Select id="grade" name="grade" defaultValue={values.grade}>
+              <option value="">انتخاب نشده</option>
+              {settings.grades.map((grade) => (
+                <option key={grade} value={grade}>
+                  {grade}
+                </option>
+              ))}
+            </Select>
+          </Field>
+
+          <Field label="مدرسه" htmlFor="school" error={fieldErrors?.school}>
+            <SchoolInput
+              defaultValue={values.school}
+              invalid={Boolean(fieldErrors?.school)}
+            />
+          </Field>
+
+          <Field
+            label="شماره صندلی"
+            htmlFor="seatNo"
+            required
+            error={fieldErrors?.seatNo}
+            hint="بین اعضای فعال باید یکتا باشد."
+          >
+            <Input
+              id="seatNo"
+              name="seatNo"
+              defaultValue={values.seatNo}
+              placeholder="12"
+              dir="ltr"
+              type="number"
+              min={1}
+              className="text-left tabular"
+              invalid={Boolean(fieldErrors?.seatNo)}
+              required
+            />
+          </Field>
+        </div>
+      </Card>
+
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <Link to="/admin/students" className={buttonClass({ variant: "ghost" })}>
+          انصراف
+        </Link>
+        <Button type="submit" loading={busy} icon="check">
+          {mode === "create" ? "ثبت عضو" : "ذخیره تغییرات"}
+        </Button>
+      </div>
+    </Form>
+  );
+}

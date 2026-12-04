@@ -1,0 +1,347 @@
+import { z } from "zod";
+import {
+  MAX_SEAT_NUMBER,
+  PUNCH_ACTIONS,
+  TIMEZONE_OPTIONS,
+  WORK_DAYS,
+} from "./constants";
+import { normalizeNationalId, toAsciiDigits } from "./persian";
+
+const persianText = (label: string, max = 60) =>
+  z
+    .string({ required_error: `${label} الزامی است` })
+    .trim()
+    .min(2, `${label} باید حداقل ۲ حرف باشد`)
+    .max(max, `${label} بیش از حد طولانی است`);
+
+const optionalText = (max = 120) =>
+  z.preprocess(
+    (v) =>
+      typeof v === "string" && v.trim() === "" ? undefined : v,
+    z.string().trim().max(max, "متن وارد شده بیش از حد طولانی است").optional(),
+  );
+
+export const nationalIdField = z
+  .string({ required_error: "کد ملی الزامی است" })
+  .transform((v) => normalizeNationalId(v))
+  .refine((v) => /^\d{10}$/.test(v), "کد ملی باید ۱۰ رقم باشد");
+
+const phoneField = z.preprocess(
+  (v) => (typeof v === "string" ? toAsciiDigits(v).replace(/[\s-]/g, "") : v),
+  z
+    .union([
+      z.literal(""),
+      z.string().regex(/^09\d{9}$/, "شماره تماس باید ۱۱ رقم و با ۰۹ شروع شود"),
+    ])
+    .optional(),
+);
+
+const moneyNumber = (positiveMessage: string) =>
+  z.preprocess(
+    (value) => {
+      if (typeof value === "string") {
+        const ascii = toAsciiDigits(value).replace(/[٬,\s]/g, "");
+        return ascii === "" ? value : Number(ascii);
+      }
+      return value;
+    },
+    z
+      .number({ invalid_type_error: "مبلغ باید عدد باشد" })
+      .int("مبلغ باید عدد صحیح باشد")
+      .positive(positiveMessage)
+      .max(1_000_000_000_000, "مبلغ وارد شده بیش از حد بزرگ است"),
+  );
+
+const dateField = z
+  .string({ required_error: "تاریخ الزامی است" })
+  .regex(/^\d{4}-\d{2}-\d{2}$/, "تاریخ نامعتبر است")
+  .refine((v) => {
+    const [y, m, d] = v.split("-").map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return (
+      dt.getUTCFullYear() === y &&
+      dt.getUTCMonth() === m - 1 &&
+      dt.getUTCDate() === d
+    );
+  }, "تاریخ نامعتبر است");
+
+/** قالب ۲۴ ساعته: ۰۰:۰۰ تا ۲۳:۵۹ و همچنین ۲۴:۰۰ به‌عنوان پایان روز. */
+const clockTimePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$|^24:00$/;
+const clockTimeMessage = "ساعت باید بین ۰۰:۰۰ تا ۲۴:۰۰ باشد";
+
+const timeField = z.string().regex(clockTimePattern, clockTimeMessage);
+
+export const loginSchema = z.object({
+  username: z
+    .string({ required_error: "نام کاربری الزامی است" })
+    .trim()
+    .min(1, "نام کاربری الزامی است")
+    .max(60),
+  password: z
+    .string({ required_error: "رمز عبور الزامی است" })
+    .min(1, "رمز عبور الزامی است")
+    .max(200),
+});
+
+export const studentCreateSchema = z.object({
+  nationalId: nationalIdField,
+  firstName: persianText("نام"),
+  lastName: persianText("نام خانوادگی"),
+  phone: phoneField.transform((v) => (v ? v : null)),
+  grade: optionalText(40).transform((v) => v ?? null),
+  school: optionalText(120).transform((v) => v ?? null),
+  seatNo: z.coerce
+    .number({ invalid_type_error: "شماره صندلی باید عدد باشد" })
+    .int("شماره صندلی باید عدد صحیح باشد")
+    .min(1, "شماره صندلی باید بزرگ‌تر از صفر باشد")
+    .max(MAX_SEAT_NUMBER, "شماره صندلی نامعتبر است"),
+});
+
+export const studentUpdateSchema = studentCreateSchema.omit({
+  nationalId: true,
+});
+
+/**
+ * Self-registration: no password is chosen. The national ID becomes both the
+ * username and the default password.
+ */
+export const registerSchema = z.object({
+  nationalId: nationalIdField,
+  firstName: persianText("نام"),
+  lastName: persianText("نام خانوادگی"),
+  phone: phoneField
+    .transform((v) => (v ? v : null))
+    .refine((v): v is string => Boolean(v), "شماره تماس الزامی است."),
+  grade: z
+    .string({ required_error: "پایه تحصیلی را انتخاب کنید." })
+    .trim()
+    .min(1, "پایه تحصیلی را انتخاب کنید.")
+    .max(40, "پایه تحصیلی نامعتبر است."),
+  school: z
+    .string({ required_error: "نام مدرسه را وارد کنید." })
+    .trim()
+    .min(2, "نام مدرسه را وارد کنید.")
+    .max(120, "نام مدرسه نامعتبر است."),
+});
+
+/** Seat + note submitted together with the payment receipt. */
+export const registrationRequestSchema = z.object({
+  seatNo: z.coerce
+    .number({ invalid_type_error: "شماره صندلی باید عدد باشد" })
+    .int("شماره صندلی باید عدد صحیح باشد")
+    .min(1, "شماره صندلی باید بزرگ‌تر از صفر باشد")
+    .max(MAX_SEAT_NUMBER, "شماره صندلی نامعتبر است"),
+  note: optionalText(300).transform((v) => v ?? null),
+});
+
+export const membershipRangeSchema = z
+  .object({
+    start: dateField,
+    end: dateField,
+  })
+  .refine((data) => data.end >= data.start, {
+    message: "تاریخ پایان باید بعد از تاریخ شروع باشد",
+    path: ["end"],
+  });
+
+export const approveRequestSchema = z
+  .object({
+    start: dateField,
+    end: dateField,
+    amount: moneyNumber("مبلغ پرداختی باید بزرگ‌تر از صفر باشد"),
+    paidOn: dateField,
+    note: optionalText(300).transform((v) => v ?? null),
+  })
+  .refine((data) => data.end >= data.start, {
+    message: "تاریخ پایان باید بعد از تاریخ شروع باشد",
+    path: ["end"],
+  });
+
+export const rejectRequestSchema = z.object({
+  adminNote: z
+    .string({ required_error: "توضیح رد درخواست الزامی است" })
+    .trim()
+    .min(3, "توضیح رد درخواست را کامل‌تر بنویسید")
+    .max(300, "توضیح بیش از حد طولانی است"),
+});
+
+export const paymentSchema = z.object({
+  studentId: z.string().min(1, "عضو را انتخاب کنید"),
+  amount: moneyNumber("مبلغ باید بزرگ‌تر از صفر باشد"),
+  paidOn: dateField,
+  note: optionalText(300).transform((v) => v ?? null),
+});
+
+export const punchSchema = z.object({
+  action: z.enum(PUNCH_ACTIONS),
+  time: z.union([z.literal(""), timeField]).optional(),
+});
+
+export const passwordChangeSchema = z
+  .object({
+    currentPassword: z.string().min(1, "رمز فعلی الزامی است").max(200),
+    newPassword: z
+      .string()
+      .min(8, "رمز جدید باید حداقل ۸ کاراکتر باشد")
+      .max(128, "رمز جدید بیش از حد طولانی است"),
+    confirmPassword: z.string().min(1, "تکرار رمز جدید الزامی است"),
+  })
+  .refine((d) => d.newPassword === d.confirmPassword, {
+    message: "رمز جدید و تکرار آن یکسان نیستند",
+    path: ["confirmPassword"],
+  })
+  .refine((d) => d.newPassword !== d.currentPassword, {
+    message: "رمز جدید نباید با رمز فعلی یکسان باشد",
+    path: ["newPassword"],
+  });
+
+export const attendanceCreateSchema = z
+  .object({
+    studentId: z.string().min(1, "عضو را انتخاب کنید"),
+    date: dateField,
+    entryTime: timeField,
+    exitTime: z.union([z.literal(""), timeField]).optional(),
+  })
+  .refine(
+    (d) => !d.exitTime || d.exitTime > d.entryTime,
+    {
+      message: "ساعت خروج باید بعد از ساعت ورود باشد",
+      path: ["exitTime"],
+    },
+  );
+
+export const attendanceUpdateSchema = z
+  .object({
+    id: z.string().min(1),
+    entryTime: timeField,
+    exitTime: z.union([z.literal(""), timeField]).optional(),
+  })
+  .refine((d) => !d.exitTime || d.exitTime > d.entryTime, {
+    message: "ساعت خروج باید بعد از ساعت ورود باشد",
+    path: ["exitTime"],
+  });
+
+/** Approve or reject a self-punch that is waiting for admin review. */
+export const punchReviewSchema = z.object({
+  id: z.string().min(1, "رکورد مشخص نشده است"),
+  action: z.enum(PUNCH_ACTIONS),
+});
+
+const clockField = z.string().regex(clockTimePattern, clockTimeMessage);
+
+const workDaySchema = z
+  .object({
+    enabled: z.boolean(),
+    start: clockField,
+    end: clockField,
+  })
+  .refine((day) => !day.enabled || day.start < day.end, {
+    message: "ساعت پایان باید بعد از ساعت شروع باشد",
+    path: ["end"],
+  });
+
+export const workHoursSchema = z
+  .record(workDaySchema)
+  .refine(
+    (value) => WORK_DAYS.every((day) => Boolean(value[day.key])),
+    { message: "ساعت کاری همه روزها باید مشخص شود" },
+  );
+
+export const settingsSchema = z.object({
+  campName: z
+    .string()
+    .trim()
+    .min(2, "نام کمپ الزامی است")
+    .max(120, "نام کمپ بیش از حد طولانی است"),
+  timezone: z
+    .string()
+    .refine(
+      (v) => {
+        try {
+          new Intl.DateTimeFormat("en-US", { timeZone: v });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      { message: "منطقه زمانی نامعتبر است" },
+    )
+    .refine(
+      (v) =>
+        (TIMEZONE_OPTIONS as readonly string[]).includes(v) ||
+        /^[A-Za-z_]+\/[A-Za-z_]+$/.test(v),
+      { message: "منطقه زمانی نامعتبر است" },
+    ),
+  grades: z
+    .array(z.string().trim().min(1).max(40))
+    .min(1, "حداقل یک پایه تحصیلی لازم است")
+    .max(20),
+  publicOnlyPresent: z.boolean(),
+  requireAttendanceApproval: z.boolean(),
+  studentSessionDays: z.coerce.number().int().min(1).max(90),
+  adminSessionHours: z.coerce.number().int().min(1).max(720),
+  workHours: workHoursSchema,
+  disabledSeatHalls: z
+    .array(z.enum(["hall1", "hall2", "hall3", "olympiad"]))
+    .max(4)
+    .default([]),
+});
+
+const adminUsernameField = z
+  .string({ required_error: "نام کاربری الزامی است" })
+  .trim()
+  .min(3, "نام کاربری باید حداقل ۳ کاراکتر باشد")
+  .max(40, "نام کاربری بیش از حد طولانی است")
+  .regex(
+    /^[A-Za-z0-9._-]+$/,
+    "نام کاربری فقط می‌تواند شامل حروف انگلیسی، عدد، نقطه، خط تیره و زیرخط باشد",
+  )
+  .transform((value) => value.toLowerCase());
+
+const adminDisplayNameField = persianText("نام نمایشی", 60);
+
+const adminPasswordField = z
+  .string({ required_error: "رمز عبور الزامی است" })
+  .min(8, "رمز عبور باید حداقل ۸ کاراکتر باشد")
+  .max(128, "رمز عبور بیش از حد طولانی است");
+
+export const adminCreateSchema = z
+  .object({
+    username: adminUsernameField,
+    displayName: adminDisplayNameField,
+    password: adminPasswordField,
+    confirmPassword: z.string().min(1, "تکرار رمز عبور الزامی است"),
+  })
+  .refine((data) => data.password === data.confirmPassword, {
+    message: "رمز عبور و تکرار آن یکسان نیستند",
+    path: ["confirmPassword"],
+  });
+
+export const adminUpdateSchema = z
+  .object({
+    adminId: z.string().min(1, "مدیر مشخص نشده است"),
+    username: adminUsernameField,
+    displayName: adminDisplayNameField,
+    password: z.string().max(128, "رمز عبور بیش از حد طولانی است").optional(),
+    confirmPassword: z
+      .string()
+      .max(128, "رمز عبور بیش از حد طولانی است")
+      .optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (!data.password) return;
+    if (data.password.length < 8) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "رمز عبور باید حداقل ۸ کاراکتر باشد",
+        path: ["password"],
+      });
+    }
+    if (data.password !== data.confirmPassword) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "رمز عبور و تکرار آن یکسان نیستند",
+        path: ["confirmPassword"],
+      });
+    }
+  });

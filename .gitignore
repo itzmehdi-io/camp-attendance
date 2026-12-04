@@ -1,0 +1,12 @@
+node_modules
+build
+.wrangler
+.react-router
+.env
+.env.*
+!.env.example
+backups
+*.log
+.DS_Store
+worker-configuration.d.ts
+*.tsbuildinfo
